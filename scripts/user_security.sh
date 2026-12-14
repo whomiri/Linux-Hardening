@@ -1,55 +1,133 @@
 #!/bin/bash
+set -euo pipefail
 
-echo "[*] Enforcing user security and password policies..."
+LOGIN_DEFS="/etc/login.defs"
+GUEST_CONF="/etc/lightdm/lightdm.conf"
+DRY_RUN=false
 
-# Backup login.defs
-sudo cp /etc/login.defs /etc/login.defs.bak
+usage() {
+    echo "Kullanım: $0 [--dry-run]"
+    echo "  --dry-run   Değişiklik uygulamadan yapılacak işlemleri gösterir."
+    exit 1
+}
 
-# Set minimum password length
-sudo sed -i 's/^PASS_MIN_LEN.*/PASS_MIN_LEN   12/' /etc/login.defs
-
-# Set password aging policy in login.defs
-sudo sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS   90/' /etc/login.defs
-sudo sed -i 's/^PASS_MIN_DAYS.*/PASS_MIN_DAYS   7/' /etc/login.defs
-sudo sed -i 's/^PASS_WARN_AGE.*/PASS_WARN_AGE   14/' /etc/login.defs
-
-# Apply password aging and inactivity policy safely
-echo "[*] Applying password aging and inactivity policy to regular users..."
-
-for user in $(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd); do
-    shell=$(getent passwd "$user" | cut -d: -f7)
-
-    # Skip system or non-login accounts
-    if [[ "$shell" == "/usr/sbin/nologin" || "$shell" == "/bin/false" ]]; then
-        echo "[-] Skipping user '$user': non-login shell."
-        continue
-    fi
-
-    # Check if the password is already expired
-    if sudo chage -l "$user" | grep -q "Password expired"; then
-        echo "[!] Skipping user '$user': password already expired."
-        continue
-    fi
-
-    # Apply aging and inactivity policy
-    echo "[+] Updating policy for user '$user'..."
-    sudo chage -M 90 -m 7 -W 14 -I 30 "$user"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        *)
+            echo "[!] Bilinmeyen parametre: $1"
+            usage
+            ;;
+    esac
 done
 
-# Disable guest login (LightDM)
-GUEST_CONF="/etc/lightdm/lightdm.conf"
-if [ -f "$GUEST_CONF" ]; then
-    sudo sed -i '/^\[SeatDefaults\]/a allow-guest=false' $GUEST_CONF
-else
-    echo "[!] LightDM not found; skipping guest account disabling."
+run_cmd() {
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] $*"
+    else
+        "$@"
+    fi
+}
+
+set_login_def() {
+    local key="$1"
+    local value="$2"
+    local file="$3"
+
+    if grep -Eq "^[[:space:]]*#?[[:space:]]*${key}[[:space:]]+" "$file"; then
+        sed -i -E "s|^[[:space:]]*#?[[:space:]]*${key}[[:space:]]+.*|${key}   ${value}|" "$file"
+    else
+        echo "${key}   ${value}" >> "$file"
+    fi
+}
+
+echo "[*] Kullanıcı ve parola güvenlik politikaları başlatılıyor (Dry-Run: $DRY_RUN)..."
+
+if [[ ! -f "$LOGIN_DEFS" ]]; then
+    echo "[!] '$LOGIN_DEFS' dosyası bulunamadı."
+    exit 1
 fi
 
-# List regular users
-echo "[+] Users with UID >= 1000:"
-awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+BACKUP_FILE="${LOGIN_DEFS}.bak.${TIMESTAMP}"
+TMP_FILE="$(mktemp)"
 
-# Check for users with empty passwords
-echo "[!] Users with empty passwords:"
-sudo awk -F: '($2 == "") { print $1 }' /etc/shadow
+cleanup() {
+    rm -f "$TMP_FILE"
+}
+trap cleanup EXIT
 
-echo "[+] User security configuration complete."
+cp "$LOGIN_DEFS" "$TMP_FILE"
+
+set_login_def "PASS_MIN_LEN" "12" "$TMP_FILE"
+set_login_def "PASS_MAX_DAYS" "90" "$TMP_FILE"
+set_login_def "PASS_MIN_DAYS" "7" "$TMP_FILE"
+set_login_def "PASS_WARN_AGE" "14" "$TMP_FILE"
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo "[DRY-RUN] /etc/login.defs farkları:"
+    diff -u "$LOGIN_DEFS" "$TMP_FILE" || true
+else
+    echo "[*] Yedek alınıyor: $BACKUP_FILE"
+    sudo cp "$LOGIN_DEFS" "$BACKUP_FILE"
+    sudo cp "$TMP_FILE" "$LOGIN_DEFS"
+    echo "[+] /etc/login.defs güncellendi."
+fi
+
+echo "[*] Normal kullanıcılar (UID >= 1000 ve < 65534) kontrol ediliyor..."
+while IFS=: read -r user _ uid _ _ _ shell; do
+    if [[ "$uid" -ge 1000 && "$uid" -lt 65534 ]]; then
+        if [[ "$shell" == "/usr/sbin/nologin" || "$shell" == "/bin/false" ]]; then
+            echo "[-] '$user' atlandı (etkileşimsiz shell: $shell)."
+            continue
+        fi
+
+        if [[ "$DRY_RUN" == true ]]; then
+            echo "[DRY-RUN] sudo chage -M 90 -m 7 -W 14 -I 30 \"$user\""
+            continue
+        fi
+
+        if sudo chage -l "$user" 2>/dev/null | grep -qi "Password expired"; then
+            echo "[!] '$user' parolası süresi dolmuş durumda, atlandı."
+            continue
+        fi
+
+        echo "[+] '$user' için parola yaşlanma/inaktivite politikası uygulanıyor..."
+        sudo chage -M 90 -m 7 -W 14 -I 30 "$user"
+    fi
+done < /etc/passwd
+
+# LightDM idempotent
+if [[ -f "$GUEST_CONF" ]]; then
+    if grep -Eq "^[[:space:]]*allow-guest[[:space:]]*=[[:space:]]*false" "$GUEST_CONF"; then
+        echo "[i] LightDM misafir girişi zaten kapalı (allow-guest=false)."
+    elif [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] $GUEST_CONF içine allow-guest=false eklenecek."
+    else
+        sudo cp "$GUEST_CONF" "${GUEST_CONF}.bak.${TIMESTAMP}"
+        if grep -q "^\[SeatDefaults\]" "$GUEST_CONF"; then
+            sudo sed -i '/^\[SeatDefaults\]/a allow-guest=false' "$GUEST_CONF"
+        else
+            printf "\n[SeatDefaults]\nallow-guest=false\n" | sudo tee -a "$GUEST_CONF" >/dev/null
+        fi
+        echo "[+] LightDM misafir girişi devre dışı bırakıldı."
+    fi
+else
+    echo "[i] LightDM bulunamadı, misafir hesabı adımı atlandı."
+fi
+
+echo "[!] Boş parolalı (kilitli olmayan) hesap kontrolü:"
+EMPTY_PW_USERS=$(sudo awk -F: '($2 == "") {print $1}' /etc/shadow || true)
+if [[ -n "$EMPTY_PW_USERS" ]]; then
+    echo "$EMPTY_PW_USERS"
+else
+    echo "[+] Boş parolalı aktif hesap bulunamadı."
+fi
+
+echo "[+] Kullanıcı güvenlik adımları tamamlandı."
